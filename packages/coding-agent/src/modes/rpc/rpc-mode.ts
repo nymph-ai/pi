@@ -112,16 +112,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			};
 
 			const onAbort = () => {
+				if (!pendingExtensionRequests.has(id)) return;
 				cleanup();
+				if (process.env.PI_RPC_EXTENSION_UI_WITHDRAWAL === "1") {
+					output({ type: "extension_ui_cancelled", id });
+				}
 				resolve(defaultValue);
 			};
 			opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
 			if (opts?.timeout) {
-				timeoutId = setTimeout(() => {
-					cleanup();
-					resolve(defaultValue);
-				}, opts.timeout);
+				timeoutId = setTimeout(onAbort, opts.timeout);
 			}
 
 			pendingExtensionRequests.set(id, {
@@ -434,6 +435,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return undefined;
 			}
 
+			case "prompt_with_id": {
+				const receipt = await session.submitRpcPrompt(
+					command.message,
+					command.clientMessageId,
+					command.images,
+					command.clientContent,
+				);
+				return success(id, "prompt_with_id", receipt);
+			}
+
+			case "steer_with_id": {
+				const receipt = await session.submitRpcSteering(command.message, command.clientMessageId);
+				return success(id, "steer_with_id", { receipt });
+			}
+
 			case "steer": {
 				const disposition = await session.steer(command.message, command.images, { source: "rpc" });
 				return success(id, "steer", { disposition });
@@ -626,6 +642,26 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			case "fork": {
 				const result = await runtimeHost.fork(command.entryId);
 				return success(id, "fork", { text: result.selectedText, cancelled: result.cancelled });
+			}
+
+			case "fork_snapshot": {
+				const { anchor } = command;
+				if (
+					anchor !== undefined &&
+					(!anchor ||
+						typeof anchor.entryId !== "string" ||
+						(anchor.position !== "before" && anchor.position !== "after"))
+				) {
+					return error(id, "fork_snapshot", "Expected an exact native entry anchor.");
+				}
+				if (!anchor && session.isStreaming) {
+					return error(
+						id,
+						"fork_snapshot",
+						"Wait for the source session to settle before forking its whole history.",
+					);
+				}
+				return success(id, "fork_snapshot", session.sessionManager.createForkSnapshot(anchor));
 			}
 
 			case "clone": {

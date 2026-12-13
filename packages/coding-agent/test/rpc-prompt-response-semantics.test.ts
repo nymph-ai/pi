@@ -79,9 +79,9 @@ function parseOutputLines(outputLines: string[]): ParsedOutputLine[] {
 		.map((line) => JSON.parse(line) as ParsedOutputLine);
 }
 
-function getPromptResponses(outputLines: string[], id: string): ParsedOutputLine[] {
+function getPromptResponses(outputLines: string[], id: string, command = "prompt"): ParsedOutputLine[] {
 	return parseOutputLines(outputLines).filter(
-		(record) => record.id === id && record.type === "response" && record.command === "prompt",
+		(record) => record.id === id && record.type === "response" && record.command === command,
 	);
 }
 
@@ -94,6 +94,8 @@ async function createRuntimeHost(options: {
 	responseDelayMs: number;
 	model?: Model<any>;
 	extensionsResult?: LoadExtensionsResult;
+	sessionManager?: SessionManager;
+	responseGate?: Promise<void>;
 }): Promise<{
 	runtimeHost: AgentSessionRuntime;
 	cleanup: () => Promise<void>;
@@ -118,14 +120,16 @@ async function createRuntimeHost(options: {
 			queueMicrotask(() => {
 				stream.push({ type: "start", partial: createAssistantMessage("") });
 				setTimeout(() => {
-					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") });
+					void (options.responseGate ?? Promise.resolve()).then(() =>
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") }),
+					);
 				}, options.responseDelayMs);
 			});
 			return stream;
 		},
 	});
 
-	const sessionManager = SessionManager.inMemory();
+	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
 	const settingsManager = SettingsManager.create(tempDir, tempDir);
 	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
@@ -176,16 +180,190 @@ async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]): P
 	rpcIo.lineHandler = undefined;
 
 	const { runtimeHost, cleanup } = await createRuntimeHost(options);
+	const signals = new Map(
+		(["SIGTERM", "SIGHUP"] as const).map((signal) => [signal, new Set(process.listeners(signal))] as const),
+	);
+	const stdinEndListeners = new Set(process.stdin.listeners("end"));
 	void runRpcMode(runtimeHost);
 	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
 
-	return { lineHandler: rpcIo.lineHandler!, runtimeHost, cleanup };
+	return {
+		lineHandler: rpcIo.lineHandler!,
+		runtimeHost,
+		cleanup: async () => {
+			for (const [signal, existing] of signals) {
+				for (const listener of process.listeners(signal)) {
+					if (!existing.has(listener)) process.removeListener(signal, listener);
+				}
+			}
+			for (const listener of process.stdin.listeners("end")) {
+				if (!stdinEndListeners.has(listener)) process.stdin.removeListener("end", listener as () => void);
+			}
+			await cleanup();
+		},
+	};
 }
 
 describe("RPC prompt response semantics", () => {
 	afterEach(() => {
 		rpcIo.outputLines = [];
 		rpcIo.lineHandler = undefined;
+	});
+
+	it("records a keyed user entry once before replying and reuses it after reopening", async () => {
+		const sessionDir = join(tmpdir(), `pi-rpc-keyed-${crypto.randomUUID()}`);
+		mkdirSync(sessionDir);
+		const sessionManager = SessionManager.create(sessionDir, sessionDir);
+		const file = sessionManager.getSessionFile()!;
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const clientContent = JSON.stringify([{ type: "resource_link", name: "fixture", uri: "fixture://original" }]);
+		const request = (id: string, message = "Hello", content = clientContent) =>
+			JSON.stringify({ id, type: "prompt_with_id", clientMessageId: "one", message, clientContent: content });
+		const receipts = (id: string) => getPromptResponses(rpcIo.outputLines, id, "prompt_with_id");
+		let entryId!: string;
+		try {
+			const first = await startRpcMode({ withAuth: true, responseDelayMs: 0, responseGate: gate, sessionManager });
+			try {
+				first.lineHandler(request("original"));
+				first.lineHandler(request("duplicate", "Do not insert this", "changed client content"));
+				await vi.waitFor(() => {
+					expect(receipts("original")).toHaveLength(1);
+					expect(receipts("duplicate")).toHaveLength(1);
+				});
+				const entries = SessionManager.open(file).getEntries();
+				const users = entries.filter((entry) => entry.type === "message" && entry.message.role === "user");
+				expect(users).toHaveLength(1);
+				expect(users[0]).toMatchObject({
+					message: { content: [{ type: "text", text: "Hello" }] },
+					clientSubmission: { sessionId: sessionManager.getSessionId(), messageId: "one", clientContent },
+				});
+				entryId = users[0]!.id;
+				expect(receipts("original")[0]).toMatchObject({
+					success: true,
+					data: { clientMessageId: "one", entryId, disposition: "inserted", clientContent },
+				});
+				expect(receipts("duplicate")[0]).toMatchObject({
+					success: true,
+					data: { clientMessageId: "one", entryId, disposition: "reused", clientContent },
+				});
+				expect(parseOutputLines(rpcIo.outputLines).some((record) => record.type === "agent_settled")).toBe(false);
+				release();
+				await vi.waitFor(() =>
+					expect(parseOutputLines(rpcIo.outputLines).some((record) => record.type === "agent_settled")).toBe(true),
+				);
+			} finally {
+				release();
+				await first.cleanup();
+			}
+			const reopened = await startRpcMode({
+				withAuth: false,
+				responseDelayMs: 0,
+				sessionManager: SessionManager.open(file),
+			});
+			try {
+				reopened.lineHandler(request("retry", "Do not insert this either", "changed again"));
+				await vi.waitFor(() =>
+					expect(receipts("retry")).toEqual([
+						expect.objectContaining({
+							success: true,
+							data: { clientMessageId: "one", entryId, disposition: "reused", clientContent },
+						}),
+					]),
+				);
+				expect(parseOutputLines(rpcIo.outputLines).some((record) => record.type === "agent_start")).toBe(false);
+			} finally {
+				await reopened.cleanup();
+			}
+		} finally {
+			rmSync(sessionDir, { recursive: true, force: true });
+		}
+	});
+
+	it("limits keyed steering to the native run and retains its committed receipt", async () => {
+		const directory = join(tmpdir(), `pi-steering-keyed-${crypto.randomUUID()}`);
+		mkdirSync(directory);
+		const sessionManager = SessionManager.create(directory, directory);
+		const file = sessionManager.getSessionFile()!;
+		const gate = Promise.withResolvers<void>();
+		const request = (id: string, clientMessageId = "steer-one") =>
+			JSON.stringify({ id, type: "steer_with_id", clientMessageId, message: "Change direction" });
+		const replies = (id: string) => getPromptResponses(rpcIo.outputLines, id, "steer_with_id");
+		const first = await startRpcMode({
+			withAuth: true,
+			responseDelayMs: 0,
+			responseGate: gate.promise,
+			sessionManager,
+		});
+		try {
+			first.lineHandler(request("idle"));
+			await vi.waitFor(() => expect(replies("idle")[0]).toMatchObject({ success: true, data: { receipt: null } }));
+			expect(parseOutputLines(rpcIo.outputLines).filter((record) => record.type === "agent_start")).toHaveLength(0);
+
+			first.lineHandler(JSON.stringify({ id: "prompt", type: "prompt", message: "Start" }));
+			await vi.waitFor(() =>
+				expect(parseOutputLines(rpcIo.outputLines).filter((record) => record.type === "agent_start")).toHaveLength(
+					1,
+				),
+			);
+			first.lineHandler(request("active"));
+			first.lineHandler(request("duplicate"));
+			await vi.waitFor(() => expect(first.runtimeHost.session.agent.hasQueuedMessages()).toBe(true));
+			expect(replies("active")).toHaveLength(0);
+			gate.resolve();
+			await vi.waitFor(() => {
+				expect(replies("active")[0]).toMatchObject({
+					success: true,
+					data: { receipt: { disposition: "inserted" } },
+				});
+				expect(replies("duplicate")[0]).toMatchObject({
+					success: true,
+					data: { receipt: { disposition: "reused" } },
+				});
+			});
+			await vi.waitFor(() =>
+				expect(
+					parseOutputLines(rpcIo.outputLines).filter((record) => record.type === "agent_settled"),
+				).toHaveLength(1),
+			);
+			const rows = SessionManager.open(file)
+				.getEntries()
+				.filter(
+					(entry) =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						entry.clientSubmission?.messageId === "steer-one",
+				);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toMatchObject({ message: { content: [{ type: "text", text: "Change direction" }] } });
+			await first.cleanup();
+
+			const reopened = await startRpcMode({
+				withAuth: false,
+				responseDelayMs: 0,
+				sessionManager: SessionManager.open(file),
+			});
+			try {
+				reopened.lineHandler(request("cold"));
+				await vi.waitFor(() =>
+					expect(replies("cold")[0]).toMatchObject({
+						success: true,
+						data: { receipt: { entryId: rows[0]!.id, disposition: "reused" } },
+					}),
+				);
+				expect(parseOutputLines(rpcIo.outputLines).filter((record) => record.type === "agent_start")).toHaveLength(
+					0,
+				);
+			} finally {
+				await reopened.cleanup();
+			}
+		} finally {
+			gate.resolve();
+			await first.cleanup();
+			rmSync(directory, { recursive: true, force: true });
+		}
 	});
 
 	it("emits one failure response when prompt preflight rejects", async () => {
@@ -398,6 +576,43 @@ describe("RPC prompt response semantics", () => {
 				});
 			});
 		} finally {
+			await cleanup();
+		}
+	});
+
+	it("reports an opted-in extension confirmation withdrawal with the original dialog ID", async () => {
+		const controller = new AbortController();
+		const result = vi.fn();
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.on("input", async (_event, ctx) => {
+						result(await ctx.ui.confirm("Confirm", "Test", { signal: controller.signal }));
+						return { action: "handled" };
+					});
+				},
+			]),
+		});
+
+		vi.stubEnv("PI_RPC_EXTENSION_UI_WITHDRAWAL", "1");
+		try {
+			lineHandler(JSON.stringify({ id: "prompt-id", type: "prompt", message: "Test" }));
+			const dialog = await vi.waitFor(() => {
+				const request = parseOutputLines(rpcIo.outputLines).find((line) => line.type === "extension_ui_request");
+				expect(request).toMatchObject({ id: expect.any(String), method: "confirm" });
+				return request!;
+			});
+			controller.abort();
+			lineHandler(JSON.stringify({ type: "extension_ui_response", id: dialog.id, confirmed: true }));
+			await vi.waitFor(() => expect(result.mock.calls).toEqual([[false]]));
+			expect(parseOutputLines(rpcIo.outputLines).filter((line) => line.type === "extension_ui_cancelled")).toEqual([
+				{ type: "extension_ui_cancelled", id: dialog.id },
+			]);
+		} finally {
+			vi.unstubAllEnvs();
+			controller.abort();
 			await cleanup();
 		}
 	});
